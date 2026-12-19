@@ -12,6 +12,7 @@ import argparse
 import logging
 import sys
 from queue import Queue, Empty
+from types import SimpleNamespace
 from meross_iot.model.push.generic import GenericPushNotification
 from meross_iot.controller.device import BaseDevice
 from meross_iot.utilities.misc import current_version
@@ -76,23 +77,33 @@ class MerossOpenHabBridge:
 
         self.log.info(f"MerossOpenHabBridge using {self.ua_header}")
 
-        self.client = mqtt.Client(self.args.mqtt_ident, clean_session=True)
+        # self.client = mqtt.Client(self.args.mqtt_ident, clean_session=True)
 
         mqtt_password = self.args.mqtt_pswd or os.environ.get('OPENHAB_MQTT_PASSWORD')
+
+        # paho-mqtt 2.0+ exige callback_api_version. VERSION2 = API courante (VERSION1 est deprecated).
+        # Client ID different de mqtt_ident pour eviter un conflit avec un autre client (ex: Broker Thing OpenHAB)
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                                  f"{self.args.mqtt_ident}-bridge", clean_session=True)
+
+        # tous les callbacks AVANT connect
+        self.client.on_connect = self.on_mqtt_connect
+        self.client.on_disconnect = self.on_mqtt_disconnect
+        self.client.on_message = self.handle_openhab_mqtt_message
+        # loop_start() gere la reconnexion automatique, pas besoin de reconnect() manuel
+        self.client.reconnect_delay_set(min_delay=1, max_delay=30)
 
         if self.mqtt_auth:
             self.client.username_pw_set(self.args.mqtt_usr, password=mqtt_password)
 
-        lwm = "Meross Gone Offline"  # Last will message
+        lwm = "Meross Gone Offline"  # Last will message (doit etre defini AVANT will_set et AVANT connect)
         self.log.info(f'Setting Last will message "{lwm}" topic is {self.args.mqtt_ident}')
         self.client.will_set(self.args.mqtt_ident, lwm, qos=1, retain=False)
 
-        self.client.connect(self.args.mqtt_server)
-        self.client.publish(self.args.mqtt_ident, payload=json.dumps({"state": True}), qos=0, retain=True)
-
+        # connect_async + loop_start: reessaie si le broker n'est pas encore disponible
+        # Le publish {"state": True} est fait dans on_mqtt_connect (a chaque connexion/reconnexion)
+        self.client.connect_async(self.args.mqtt_server, keepalive=60)
         self.client.loop_start()
-        self.client.on_disconnect = self.reconnect_mqtt_client
-        self.client.on_message = self.handle_openhab_mqtt_message
 
         password = self.args.password or os.environ.get('MEROSS_PASSWORD')
         api_base = 'https://' + self.args.api_base_url
@@ -102,7 +113,8 @@ class MerossOpenHabBridge:
         try:
             self.meross_api = await MerossHttpClient.async_from_user_password(api_base_url=api_base,
                                                                               email=self.args.email, password=password)
-        except:
+        except Exception:
+            self.log.exception("Meross login exception")
             print(f"Erreur de login - ajouter des apostrophes au besoin pour encapsuler le password")
             self.log.info(f"Erreur de login -- ajouter des apostrophes au besoin pour encapsuler le password")
             sys.exit(1)
@@ -121,18 +133,43 @@ class MerossOpenHabBridge:
         await self.subscribe_broker()
 
     async def stop(self):
-        self.client.publish(self.args.mqtt_ident, payload=json.dumps({"state": False}), qos=0, retain=True)
-        self.manager.unregister_push_notification_handler_coroutine(self.event_handler)
         self.stopped = True
-        self.manager.close()
-        await self.meross_api.async_logout()
-        self.client.loop_stop()
-        self.client.disconnect()
+        if self.client is not None:
+            try:
+                info = self.client.publish(self.args.mqtt_ident, payload=json.dumps({"state": False}), qos=0,
+                                           retain=True)
+                # attendre que le message parte avant de couper la connexion
+                info.wait_for_publish(timeout=2)
+            except Exception:
+                self.log.exception("Could not publish offline state")
+        if self.manager is not None:
+            self.manager.unregister_push_notification_handler_coroutine(self.event_handler)
+            self.manager.close()
+        if self.meross_api is not None:
+            await self.meross_api.async_logout()
+        if self.client is not None:
+            self.client.loop_stop()
+            self.client.disconnect()
 
-    def reconnect_mqtt_client(self, client, userdata, rc):
-        if rc != 0:
-            self.log.warning("Unexpected MQTT disconnect, auto re-connect ...")
-            self.client.reconnect()
+    # Appele par paho (dans son thread) a chaque connexion ET reconnexion au broker MQTT
+    # Signature VERSION2: (client, userdata, flags, reason_code, properties)
+    def on_mqtt_connect(self, client, userdata, flags, reason_code, properties):
+        self.log.info(f"MQTT connected (reason_code={reason_code})")
+        if reason_code.is_failure:
+            return
+        client.publish(self.args.mqtt_ident, payload=json.dumps({"state": True}), qos=0, retain=True)
+        if self.manager is not None:
+            # Avec clean_session=True les abonnements sont perdus a la reconnexion.
+            # on_connect tourne dans le thread paho: on passe par la queue consommee par asyncio
+            # qui va appeler subscribe_broker() (meme chemin que le message control/resub)
+            self.queue.put_nowait((client, userdata, SimpleNamespace(
+                topic=f"{self.args.mqtt_ident}/control", payload=b"resub", qos=0, retain=False)))
+
+    # Signature VERSION2: (client, userdata, disconnect_flags, reason_code, properties)
+    def on_mqtt_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
+        if reason_code.is_failure:
+            self.log.warning(
+                f"Unexpected MQTT disconnect (reason_code={reason_code}), paho will auto re-connect")
 
     # internal loop waiting for messages published on OpenHAB MQTT
     async def consume(self):
@@ -142,7 +179,7 @@ class MerossOpenHabBridge:
                 (client, userdata, message) = self.queue.get(block=False)
                 await self.async_handle_openhab_mqtt_message(client, userdata, message)
             except Empty:
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.1)
                 continue
 
     # Message received from OpenHAB MQTT to be forwarded to a Meross devices (via MQTT)
@@ -161,7 +198,7 @@ class MerossOpenHabBridge:
         if len(msg_split) > 2:
             if msg_split[0] == self.args.mqtt_ident and msg_split[-1] == "set":
                 await self.handle_message("/".join(msg_split[1:-1]), str(message.payload.decode("utf-8")))
-        elif msg_split[0] == self.args.mqtt_ident and msg_split[1] == "control":
+        elif len(msg_split) > 1 and msg_split[0] == self.args.mqtt_ident and msg_split[1] == "control":
             self.log.info(
                 "Receiving MQTT message '" + message.payload.decode("utf-8") + "' for Meross Bridge controlling")
             if message.payload.decode("utf-8") == "resub":
@@ -181,56 +218,60 @@ class MerossOpenHabBridge:
             device_name = topic_split[0]
 
             if self.manager is not None:
-                device = self.manager.find_devices(device_name=device_name, online_status=OnlineStatus.ONLINE)
-                if device is not None:
-                    if len(topic_split) == 1:
+                # find_devices retourne une liste (vide si rien trouve ou si l'appareil est hors ligne)
+                devices = self.manager.find_devices(device_name=device_name, online_status=OnlineStatus.ONLINE)
+                if not devices:
+                    self.log.error("Device '%s' not found or offline !" % device_name)
+                    return
+                device = devices[0]
+
+                if len(topic_split) == 1:
+                    if 'state' in msg:
+                        if msg['state'] == 'ON':
+                            await device.async_turn_on(channel=0)
+                        elif msg['state'] == 'OFF':
+                            await device.async_turn_off(channel=0)
+                    elif 'rgb' in msg:
+                        # self.log.info(f'"For device {device.name} Will do rgb {msg['state']}"')
+                        # On attend une chaîne "R,G,B" (ex: "255,0,0")
+                        rgb_values = msg['rgb'].split(',')
+                        if len(rgb_values) == 3:
+                            r = int(rgb_values[0])
+                            g = int(rgb_values[1])
+                            b = int(rgb_values[2])
+
+                            self.log.info(f"Setting device {device.name} to RGB: {r},{g},{b}")
+
+                            # Appel à la librairie MerossIot
+                            # Note: async_set_light_color prend souvent des tuples RGB
+                            await device.async_set_light_color(rgb=(r, g, b), channel=0)
+                        else:
+                            self.log.error(f"Invalid RGB format received: {msg['rgb']}")
+
+                elif len(topic_split) == 2:
+                    channel_name = topic_split[1]
+                    cNo = -1
+                    if channel_name.startswith("channel_"):
+                        cNo = int(channel_name.replace("channel_", ""))
+                    else:
+                        # MerossIot 0.4+: les canaux sont des objets avec .name
+                        # (ancien code: channels[i]['devName'] == channel_name)
+                        for i, ch in enumerate(device.channels):
+                            if ch.name == channel_name:
+                                cNo = i
+                    if cNo > -1:
                         if 'state' in msg:
                             if msg['state'] == 'ON':
-                                await device[0].async_turn_on(channel=0)
+                                await device.async_turn_on(channel=cNo)
                             elif msg['state'] == 'OFF':
-                                await device[0].async_turn_off(channel=0)
-                        elif 'rgb' in msg:
-                            # self.log.info(f'"For device {device[0].name} Will do rgb {msg['state']}"')
-                            # On attend une chaîne "R,G,B" (ex: "255,0,0")
-                            rgb_values = msg['rgb'].split(',')
-                            if len(rgb_values) == 3:
-                                r = int(rgb_values[0])
-                                g = int(rgb_values[1])
-                                b = int(rgb_values[2])
-
-                                self.log.info(f"Setting device {device[0].name} to RGB: {r},{g},{b}")
-
-                                # Appel à la librairie MerossIot
-                                # Note: async_set_light_color prend souvent des tuples RGB
-                                await device[0].async_set_light_color(rgb=(r, g, b), channel=0)
-                            else:
-                                self.log.error(f"Invalid RGB format received: {msg['rgb']}")
-
-                    elif len(topic_split) == 2:
-                        channel_name = topic_split[1]
-                        cNo = -1
-                        if channel_name.startswith("channel_"):
-                            cNo = int(channel_name.replace("channel_", ""))
-                        else:
-                            channels = device.channels
-                            for i in range(len(channels)):
-                                if 'devName' in channels[i] and channels[i]['devName'] == channel_name:
-                                    cNo = i
-                        if cNo > -1:
-                            if 'state' in msg:
-                                if msg['state'] == 'ON':
-                                    await device[0].async_turn_on(channel=cNo)
-                                elif msg['state'] == 'OFF':
-                                    await device[0].async_turn_off(channel=cNo)
-                        else:
-                            self.log.error("Channel '%s' not found for device '%s'!" % (topic_split[1], device_name))
-                else:
-                    self.log.error("Device '%s' not found !" % device_name)
+                                await device.async_turn_off(channel=cNo)
+                    else:
+                        self.log.error("Channel '%s' not found for device '%s'!" % (topic_split[1], device_name))
 
         except json.decoder.JSONDecodeError:
             self.log.error("String %s could not be converted to JSON" % messageStr)
-        except:
-            self.log.error("Unexpected error in MQTT message handling:", sys.exc_info()[0])
+        except Exception:
+            self.log.exception("Unexpected error in MQTT message handling")
 
     # setup topics to be listened to when OpenHAB wants to to send a command to a Meross Device
     # no channel device topic format is meross/device name/set
@@ -238,33 +279,40 @@ class MerossOpenHabBridge:
     # where the expected json message is
     # { "state" : "OFF"} or { "state" : "ON"}
     # samples topics: meross/color-bulb/set, meross/Smart Outdoor Plug 2/channel_1/set meross/couleur/set
+    # Note: le prefixe "meross" est en fait self.args.mqtt_ident (--mqtt-ident)
 
     async def subscribe_broker(self):
         # print("All the supported devices I found:")
         all_devices = self.manager.find_devices()
         self.log.info("Subscribing to OpenHab MQTT:")
+        prefix = self.args.mqtt_ident
         for d in all_devices:
-            # next statement is mandadory
-            # ERROR:Please invoke async_update() for this device (couleur) before accessing its state.
-            # Failure to do so may result in inconsistent state.
+            # un probleme avec un appareil (hub, capteur sans is_on(), timeout...) ne doit pas
+            # empecher les autres appareils d'etre traites
             try:
-                await d.async_update()  # fetch the complete device state.
-            except:
-                self.log.error(f'async_update timeout')
+                # next statement is mandadory
+                # ERROR:Please invoke async_update() for this device (couleur) before accessing its state.
+                # Failure to do so may result in inconsistent state.
+                try:
+                    await d.async_update()  # fetch the complete device state.
+                except Exception:
+                    self.log.error(f'async_update timeout for {d.name}')
 
-            if len(d.channels) > 1:
-                channels = d.channels
-                for i in range(len(channels)):
-                    self.client.subscribe("meross/%s/channel_%i/set" % (d.name, i))
-                    # self.client.subscribe(f'{self.args.mqtt_ident}"/%s/channel_%i/set" % (d.name, i)')
+                if len(d.channels) > 1:
+                    channels = d.channels
+                    for i in range(len(channels)):
+                        self.client.subscribe("%s/%s/channel_%i/set" % (prefix, d.name, i))
+                        # self.client.subscribe(f'{self.args.mqtt_ident}"/%s/channel_%i/set" % (d.name, i)')
 
-                    self.log.info("Topic: meross/%s/channel_%i/set" % (d.name, i))
+                        self.log.info("Topic: %s/%s/channel_%i/set" % (prefix, d.name, i))
 
-                    self.client.publish("meross/%s/channel_%s" % (d.name, i), getJsonMsg(d, i))
-            else:
-                self.client.subscribe("meross/%s/set" % d.name)
-                self.log.info("Topic: meross/%s/set" % d.name)
-                self.client.publish("meross/%s/channel_%s" % (d.name, 0), getJsonMsg(d, 0))
+                        self.client.publish("%s/%s/channel_%s" % (prefix, d.name, i), getJsonMsg(d, i))
+                else:
+                    self.client.subscribe("%s/%s/set" % (prefix, d.name))
+                    self.log.info("Topic: %s/%s/set" % (prefix, d.name))
+                    self.client.publish("%s/%s/channel_%s" % (prefix, d.name, 0), getJsonMsg(d, 0))
+            except Exception:
+                self.log.exception(f"Could not subscribe/publish device {d.name}")
 
         # MQTT message from OpenHAB for Meross control
         s = f'{self.args.mqtt_ident}/control'
@@ -277,9 +325,12 @@ class MerossOpenHabBridge:
     # 21 Feb. 2023: Ajouté anager: MerossManager pour retirer erreur du mauvais nombre de parametres
     # event_handler() takes 3 positional arguments but 4 were given
     # https://community.openhab.org/t/meross-python-library-with-mqtt/83362/40?u=denis_lambert
+    # manager=None: fonctionne que la librairie passe 2 ou 3 parametres
     async def event_handler(self, push_notification: GenericPushNotification, target_devices: [BaseDevice],
-                            manager: MerossManager):
+                            manager: MerossManager = None):
         try:
+            prefix = self.args.mqtt_ident
+
             if push_notification.namespace == Namespace.CONTROL_BIND \
                     or push_notification.namespace == Namespace.SYSTEM_ONLINE \
                     or push_notification.namespace == Namespace.HUB_ONLINE:
@@ -310,13 +361,13 @@ class MerossOpenHabBridge:
 
                     '''
                     # samples topic publishing
-                    
+
                     # meross/perron jaune/channel_0
                     # {"state": "OFF", "type": "mss550x", "ChannelName": "Main channel", "friendlyName": "perron jaune", "online": true}
-        
+
                     # meross/Smart Outdoor Plug 2/channel_1
                     # {"state": "OFF", "type": "mss620", "ChannelName": "Switch 1", "friendlyName": "Smart Outdoor Plug 2", "online": true}
-                    
+
                     # meross/couleur/channel_0
                     # {"state": "OFF", "type": "msl120j", "ChannelName": "Main channel", "friendlyName": "couleur", "online": true}
                     '''
@@ -326,7 +377,7 @@ class MerossOpenHabBridge:
                     else:
                         cNo = cTog[0]['channel']
 
-                    self.client.publish("meross/%s/channel_%s" % (target_devices[0].name, cNo),
+                    self.client.publish("%s/%s/channel_%s" % (prefix, target_devices[0].name, cNo),
                                         getJsonMsg(target_devices[0], cNo))
 
             elif push_notification.namespace == Namespace.CONTROL_LIGHT:
@@ -339,13 +390,22 @@ class MerossOpenHabBridge:
                     '''
                     self.log.info(
                         f'push notification for {target_devices[0].name} from namespace  "{str(push_notification.namespace)}": {str(push_notification.raw_data)}')
+
+                    # republier l'etat pour que OpenHAB voie les changements faits depuis l'app Meross
+                    cLight = push_notification.raw_data.get('light', None)
+                    if type(cLight) is dict:
+                        cNo = cLight.get('channel', 0)
+                    else:
+                        cNo = 0
+                    self.client.publish("%s/%s/channel_%s" % (prefix, target_devices[0].name, cNo),
+                                        getJsonMsg(target_devices[0], cNo))
             else:
                 if len(target_devices) > 0:
                     self.log.warning(
                         f'Unknown push notification for {target_devices[0].name} from namespace  "{str(push_notification.namespace)}": {str(push_notification.raw_data)}')
                 return
-        except:
-            self.log.error("Unexpected error in push notification event_handler:", sys.exc_info()[0])
+        except Exception:
+            self.log.exception("Unexpected error in push notification event_handler")
 
 
 def parse_command_line():
