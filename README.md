@@ -20,7 +20,7 @@ Please refer to sample_meross2mqttV2.service as an example on how to use this ap
 #### 2.4
 
 ### Compatibility
-- ** using latest MerossIot 0.4.10.4
+- **using latest MerossIot 0.4.10.4
 - **paho-mqtt 2.x support**: `mqtt.Client` now passes the required `callback_api_version`. Uses `CallbackAPIVersion.VERSION2`, so there is no deprecation warning.
 - **Callback signatures updated for VERSION2**:
   - `on_connect(client, userdata, flags, reason_code, properties)`
